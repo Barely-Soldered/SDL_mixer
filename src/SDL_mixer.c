@@ -242,6 +242,8 @@ static void TrackStopped(MIX_Track *track)
 
 static void ApplyFade(MIX_Track *track, int channels, float *pcm, int frames)
 {
+    SDL_assert(frames >= 0);
+
     // !!! FIXME: this is probably pretty naive.
 
     if (track->fade_direction == 0) {
@@ -412,6 +414,9 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
                 const Sint64 newpos = (Sint64)(track->position + frames_read);
                 if (newpos >= maxpos) {  // we read past the end of the fade out or maxframes, we need to clamp.
                     br -= (int)(((newpos - maxpos) * raw_channels) * sizeof(float));
+                    if (br < 0) {
+                        br = 0;
+                    }
                     frames_read = br / (sizeof (float) * raw_channels);
                     end_of_audio = true;
                 }
@@ -574,9 +579,10 @@ static void SDLCALL MixerCallback(void *userdata, SDL_AudioStream *stream, int a
         int group_bytes = 0;
         MIX_Track *next_track = NULL;
         for (MIX_Track *track = group->tracks; track; track = next_track) {
+            LockTrack(track);
             next_track = track->group_next;  // this won't save you from a callback going totally rogue, but it'll deal with the current track leaving the group.
 
-            track->currently_mixing = true;
+            track->currently_inuse = true;
 
             const int to_be_read = (additional_amount / SDL_AUDIO_FRAMESIZE(mixer->spec)) * SDL_AUDIO_FRAMESIZE(track->output_spec);
             const int br = SDL_GetAudioStreamData(track->output_stream, getbuf, to_be_read);
@@ -610,8 +616,11 @@ static void SDLCALL MixerCallback(void *userdata, SDL_AudioStream *stream, int a
                 }
             }
 
-            track->currently_mixing = false;
-            if (track->destroy_requested) {  // callback asked to destroy the track while we were still using it.
+            track->currently_inuse = false;
+            const bool destroy_requested = track->destroy_requested;  // save this off just in case, but if the callback destroyed the track, _nothing_ else should touch it once this unlocks.
+            UnlockTrack(track);
+
+            if (destroy_requested) {  // callback asked to destroy the track while we were still using it.
                 MIX_DestroyTrack(track);  // actually kill it now.
             }
         }
@@ -720,12 +729,13 @@ void MIX_Quit(void)
     }
 
     // actually shutting down now.
-    while (all_audiodecoders) {
-        MIX_DestroyAudioDecoder(all_audiodecoders);
-    }
 
     while (all_mixers) {
         MIX_DestroyMixer(all_mixers);
+    }
+
+    while (all_audiodecoders) {
+        MIX_DestroyAudioDecoder(all_audiodecoders);
     }
 
     while (all_audios) {
@@ -1515,7 +1525,7 @@ void MIX_DestroyTrack(MIX_Track *track)
     // handle the case where someone destroys a track during a mixer callback.  :O
     //  tracks are not currently reference-counted like MIX_Audio objects are, but
     //  we'll catch this specific case for now.
-    if (track->currently_mixing) {
+    if (track->currently_inuse) {
         track->destroy_requested = true;
         UnlockMixer(mixer);
         return;
@@ -1685,6 +1695,7 @@ bool MIX_SetTrackAudio(MIX_Track *track, MIX_Audio *audio)
     if (audio) {
         // external MIX_Audios shouldn't be able to get into a state where they aren't precached (except SINEWAVE,
         // which is generated on the fly). Make this assert more generic if we add another thing like SINEWAVE later!
+        // MIX_GetTrackAudio() makes a similar check, so if you make this more generic, change that, too!
         SDL_assert((audio->precache != NULL) || (audio->decoder == &MIX_Decoder_SINEWAVE));
 
         if (audio->precache) {
@@ -2136,7 +2147,12 @@ MIX_Audio *MIX_GetTrackAudio(MIX_Track *track)
     MIX_Audio *retval = NULL;
     if (CheckTrackParam(track)) {
         LockTrack(track);
-        retval = (track->input_audio && track->input_audio->precache) ? track->input_audio : NULL;  // don't allow access to the MIX_Audio if this was a temporary one created for MIX_SetTrackIOStream.
+        // don't allow access to the MIX_Audio if this was a temporary one created for MIX_SetTrackIOStream.
+        // external MIX_Audios shouldn't be able to get into a state where they aren't precached (except SINEWAVE,
+        // which is generated on the fly). Make this check (and the one in MIX_SetTrackAudio()) more generic if we add another thing like SINEWAVE later!
+        if (track->input_audio && (track->input_audio->precache || (track->input_audio->decoder == &MIX_Decoder_SINEWAVE))) {
+            retval = track->input_audio;
+        }
         UnlockTrack(track);
     }
     return retval;
@@ -2399,7 +2415,9 @@ static void StopTrack(MIX_Track *track, Sint64 fadeOut)
             if (track->internal_stream) {
                 SDL_ClearAudioStream(track->internal_stream);  // make sure we don't leave old data hanging around.
             }
+            track->currently_inuse = true;
             TrackStopped(track);
+            track->currently_inuse = false;
         } else {
             track->total_fade_frames = fadeOut;
             track->fade_frames = fadeOut;
@@ -2408,6 +2426,10 @@ static void StopTrack(MIX_Track *track, Sint64 fadeOut)
         }
     }
     UnlockTrack(track);
+
+    if (track->destroy_requested) {  // callback asked to destroy the track while we were still touching it.
+        MIX_DestroyTrack(track);  // actually kill it now.
+    }
 }
 
 bool MIX_StopTrack(MIX_Track *track, Sint64 fade_out_frames)
@@ -2840,7 +2862,7 @@ bool MIX_SetTrack3DPosition(MIX_Track *track, const MIX_Point3D *position)
         track->position3d[0] = track->position3d[1] = track->position3d[2] = 0.0f;
     } else {
         float *tposition3d = track->position3d;
-        if (toggling || ((tposition3d[0] != position->x) || (tposition3d[2] != position->y) || (tposition3d[2] != position->z))) {
+        if (toggling || ((tposition3d[0] != position->x) || (tposition3d[1] != position->y) || (tposition3d[2] != position->z))) {
             tposition3d[0] = position->x;
             tposition3d[1] = position->y;
             tposition3d[2] = position->z;
@@ -2999,17 +3021,17 @@ bool MIX_SetTrackGroup(MIX_Track *track, MIX_Group *group)
     MIX_Group *oldgroup = track->group;
     if (group != oldgroup) {
         if (oldgroup) {   // remove from current group, if in one.
-            if (track->group_prev) {
-                track->group_prev->group_next = track->group_next;
-                track->group_prev = NULL;
-            } else {
-                oldgroup->tracks = track->group_next;
-            }
             if (track->group_next) {
                 track->group_next->group_prev = track->group_prev;
             }
+            if (track->group_prev) {
+                track->group_prev->group_next = track->group_next;
+            } else {
+                oldgroup->tracks = track->group_next;
+            }
         }
 
+        track->group_prev = NULL;
         track->group_next = group->tracks;
         if (group->tracks) {
             group->tracks->group_prev = track;
@@ -3085,16 +3107,16 @@ MIX_AudioDecoder * MIX_CreateAudioDecoder_IO(SDL_IOStream *io, bool closeio, SDL
     if (!audiodecoder->audio) {
         SDL_free(audiodecoder);
         return NULL;
-    }
-
-    if (!audiodecoder->audio->decoder->init_track(audiodecoder->audio->decoder_userdata, io, &audiodecoder->audio->spec, audiodecoder->audio->props, &audiodecoder->track_userdata)) {
+    } else if (!audiodecoder->audio->decoder->init_track(audiodecoder->audio->decoder_userdata, io, &audiodecoder->audio->spec, audiodecoder->audio->props, &audiodecoder->track_userdata)) {
         MIX_DestroyAudio(audiodecoder->audio);
         SDL_free(audiodecoder);
         return NULL;
-    }
-
-    audiodecoder->stream = SDL_CreateAudioStream(&audiodecoder->audio->spec, &audiodecoder->audio->spec);
-    if (!audiodecoder->stream) {
+    } else if (!audiodecoder->audio->decoder->seek(audiodecoder->track_userdata, 0)) {
+        audiodecoder->audio->decoder->quit_track(audiodecoder->track_userdata);
+        MIX_DestroyAudio(audiodecoder->audio);
+        SDL_free(audiodecoder);
+        return NULL;
+    } else if ((audiodecoder->stream = SDL_CreateAudioStream(&audiodecoder->audio->spec, &audiodecoder->audio->spec)) == NULL) {
         audiodecoder->audio->decoder->quit_track(audiodecoder->track_userdata);
         MIX_DestroyAudio(audiodecoder->audio);
         SDL_free(audiodecoder);
@@ -3170,9 +3192,9 @@ int MIX_DecodeAudio(MIX_AudioDecoder *audiodecoder, void *buffer, int buflen, co
 {
     if (!CheckAudioDecoderParam(audiodecoder)) {
         return -1;
+    } else if (!SDL_SetAudioStreamFormat(audiodecoder->stream, NULL, spec)) {
+        return -1;  // error string will be set by SDL.
     }
-
-    SDL_SetAudioStreamFormat(audiodecoder->stream, NULL, spec);
 
     while (SDL_GetAudioStreamAvailable(audiodecoder->stream) < buflen) {
         if (!audiodecoder->audio->decoder->decode(audiodecoder->track_userdata, audiodecoder->stream)) {

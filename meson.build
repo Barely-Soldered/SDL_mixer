@@ -1,7 +1,7 @@
 project(
   'SDL3_mixer',
   'c',
-  version: '3.2.2',
+  version: '3.2.6',
   license: 'Zlib',
   meson_version: '>= 1.0.0',
   default_options: [
